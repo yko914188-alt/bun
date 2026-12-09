@@ -1,0 +1,100 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Primitive Helpers
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // =========================================================================
+    // Validation Blueprint: LostItem (Matches firebase-blueprint.json verbatim)
+    // =========================================================================
+    function isValidLostItem(data) {
+      return data.keys().hasAll([
+          'itemName',
+          'category',
+          'foundLocation',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'itemName',
+          'category',
+          'foundLocation',
+          'status',
+          'ownerId',
+          'createdAt',
+          'updatedAt',
+          'returnedAt'
+        ])
+        && data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 100
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 50
+        && data.foundLocation is string && data.foundLocation.size() >= 1 && data.foundLocation.size() <= 120
+        && data.status in ['보관중', '반환 완료']
+        && (!('ownerId' in data) || (data.ownerId is string && isValidId(data.ownerId)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (
+          (data.status == '보관중' && !('returnedAt' in data)) ||
+          (data.status == '반환 완료' && 'returnedAt' in data && data.returnedAt is timestamp)
+        );
+    }
+
+    function isMarkReturnedAction() {
+      return existing().status == '보관중'
+        && incoming().status == '반환 완료'
+        && incoming().createdAt == existing().createdAt
+        && incoming().itemName == existing().itemName
+        && incoming().category == existing().category
+        && incoming().foundLocation == existing().foundLocation
+        && incoming().updatedAt == request.time
+        && incoming().returnedAt == request.time;
+    }
+
+    // =========================================================================
+    // Collection: /lostItems/{itemId}
+    // Public no-login ledger explicitly requested by the user, hardened with
+    // strict schema validation, length caps, immutable fields, server
+    // timestamps, and terminal state locking.
+    // =========================================================================
+    match /lostItems/{itemId} {
+      allow get: if isValidId(itemId)
+        && existing().status in ['보관중', '반환 완료'];
+
+      allow list: if existing().status in ['보관중', '반환 완료'];
+
+      allow create: if isValidId(itemId)
+        && isValidLostItem(incoming())
+        && !('ownerId' in incoming())
+        && incoming().status == '보관중'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(itemId)
+        && isValidLostItem(incoming())
+        && (
+          isMarkReturnedAction()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'returnedAt'])
+        );
+
+      allow delete: if false;
+    }
+  }
+}
